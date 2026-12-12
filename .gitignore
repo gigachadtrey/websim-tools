@@ -1,0 +1,4 @@
+.env
+.websim-tools-state.json
+*.part
+__pycache__/
