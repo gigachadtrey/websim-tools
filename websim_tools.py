@@ -62,7 +62,7 @@ import argparse, concurrent.futures, fnmatch, hashlib, json, mimetypes, os, re, 
 import urllib.error, urllib.parse, urllib.request, uuid
 
 UA = "relay-listener/1.0"
-RELAY_HOST = "g1s6b0rsy6wnqpz7r8po.c.websim.com"
+RELAY_HOST = "waf39phpjog9ytnsmy5q.c.websim.com"
 RELAY = f"https://{RELAY_HOST}/api/relay"
 API = "https://api.websim.com/api/v1"          # direct public API (downloads only)
 BUCKET = "https://project-assets.websim.com"   # file bytes for downloads
