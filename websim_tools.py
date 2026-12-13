@@ -26,6 +26,14 @@ Examples:
     python3 websim_tools.py download https://websim.com/@Trey6383/best-websim-roblox
     python3 websim_tools.py download kl72c7t2gtkvvtdb2hmx:204 --timing
 
+    # compare local files against a published version (read-only, no Relay key):
+    # exact mode HEADs the CDN for same-size files and compares ETag MD5s;
+    # --fast skips HEADs and relies on size + the recorded state manifest.
+    # (exit 0 = identical, 1 = differences found, 2 = error)
+    python3 websim_tools.py compare kl72c7t2gtkvvtdb2hmx 204 --dir ./localdir
+    python3 websim_tools.py compare kl72c7t2gtkvvtdb2hmx --fast --json index.html app.js
+    python3 websim_tools.py compare kl72c7t2gtkvvtdb2hmx 204 --write-manifest
+
     # Relay management
     python3 websim_tools.py status [--verify]
     python3 websim_tools.py me
@@ -244,6 +252,292 @@ def latest_version(pid):
 def fetch_public_assets(pid, version):
     data, dt = public_get(f"{API}/projects/{pid}/revisions/{version}/assets")
     return data["assets"], dt
+
+# ---------------------------------------------------------------- compare
+
+def file_md5(path, chunk=1 << 20):
+    """Streaming MD5 of a file's raw bytes (never loads it whole into memory)."""
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+def norm_rel(p):
+    """Normalize to a forward-slash relative path (strip ./ and leading /)."""
+    p = (p or "").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.strip("/")
+
+def bucket_head_md5(bucket_key, timeout=30):
+    """MD5 of the bucket object from its ETag, or None if unusable/failed.
+
+    The CDN serves plain files with ETag = content MD5. Multipart objects
+    (very large files) carry ETag "<md5>-<parts>", which is NOT a content
+    hash — those return None so callers fall back to a size verdict.
+    """
+    if not bucket_key:
+        return None
+    url = f"{BUCKET}/{bucket_key.lstrip('/')}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA}, method="HEAD")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            etag = (r.headers.get("ETag") or "").strip().strip('"').strip()
+    except Exception:
+        return None
+    etag = etag.split("-", 1)[0].strip().lower()   # drop multipart "-N" suffix
+    if etag and "-" not in etag and all(c in "0123456789abcdef" for c in etag) \
+            and len(etag) == 32:
+        return etag
+    return None
+
+def scan_compare_local(root, paths=None):
+    """{relpath: abspath} for the files to compare under root.
+
+    paths=None -> whole folder (same exclusions as scan_local: SKIP_NAMES
+    dirs/files and *.part). paths given -> each entry may be a file or a
+    directory under root (dirs expand recursively with the same exclusions);
+    a file path that does not exist is still returned (mapped to its would-be
+    location) so the caller can classify it as missing_local. Raises
+    SystemExit listing any path that escapes root or is a skipped name.
+    """
+    root = os.path.abspath(root)
+    out = {}
+    if paths is None:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_NAMES)
+            for fn in sorted(filenames):
+                if fn in SKIP_NAMES or fn.endswith(".part"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                rel = os.path.relpath(full, root).replace(os.sep, "/")
+                out[rel] = full
+        return out
+    for raw in paths:
+        p = norm_rel(raw)
+        if not p:
+            raise SystemExit(f"empty path argument: {raw!r}")
+        parts = p.split("/")
+        if any(seg == ".." for seg in parts):
+            raise SystemExit(f"path escapes --dir: {raw}")
+        if any(seg in SKIP_NAMES for seg in parts) or p.endswith(".part"):
+            raise SystemExit(f"path is excluded by websim-tools rules: {raw}")
+        full = os.path.join(root, *parts)
+        if os.path.isdir(full):
+            for dirpath, dirnames, filenames in os.walk(full):
+                dirnames[:] = sorted(d for d in dirnames if d not in SKIP_NAMES)
+                for fn in sorted(filenames):
+                    if fn in SKIP_NAMES or fn.endswith(".part"):
+                        continue
+                    f2 = os.path.join(dirpath, fn)
+                    rel = os.path.relpath(f2, root).replace(os.sep, "/")
+                    out[rel] = f2
+        else:
+            out[p] = full
+    return out
+
+def compare_project(pid, version=None, local_dir=None, paths=None, exact=True,
+                    workers=16, manifest=None):
+    """Compare local files to a published revision WITHOUT downloading them.
+
+    Read-only and keyless: uses the public assets listing plus (exact mode)
+    HEADs on the bucket CDN. Returns a dict:
+      {project_id, version, identical, same, differs, missing_local,
+       missing_remote, unknown, details}
+    details[path] = {local_size, remote_size, local_md5, remote_etag_md5,
+                     remote_bucket_key, remote_updated_at, verdict, reason}
+    verdict is one of same|differs|missing_local|missing_remote|unknown.
+    `unknown` only occurs in fast mode (same size, no manifest md5) or when
+    an exact HEAD fails / is a multipart ETag. Raises SystemExit on error.
+    """
+    local_dir = local_dir or "."
+    if not os.path.isdir(local_dir):
+        raise SystemExit(f"--dir is not a directory: {local_dir}")
+    if manifest is None:
+        manifest = load_local_state(os.path.abspath(local_dir)).get("paths") or {}
+    if version is None:
+        version = latest_version(pid)
+    try:
+        assets, _ = fetch_public_assets(pid, version)
+    except Exception as e:
+        raise SystemExit(f"cannot list assets for {pid} @ v{version}: {e}") from None
+    remote = {}
+    for a in assets:
+        if a.get("path") not in remote:      # first record wins (like plan_uploads)
+            remote[a["path"]] = a
+    local = scan_compare_local(local_dir, paths)
+    # An empty selection is an error ONLY when the user picked files/dirs
+    # explicitly or the remote is empty too. Whole-dir against a non-empty
+    # revision just means every remote file is missing_local.
+    if not local and (paths is not None or not remote):
+        raise SystemExit("empty selection — no local files to compare")
+    root = os.path.abspath(local_dir)
+    result = {"project_id": pid, "version": version, "identical": False,
+              "same": [], "differs": [], "missing_local": [], "missing_remote": [],
+              "unknown": [], "details": {}}
+    details = result["details"]
+    if paths is None:
+        # whole-dir: remote paths with no local file are missing_local too
+        for path in sorted(remote):
+            if path not in local:
+                a = remote[path]
+                details[path] = {"local_size": None, "remote_size": a.get("size"),
+                                 "local_md5": None, "remote_etag_md5": None,
+                                 "remote_bucket_key": a.get("bucket_key"),
+                                 "remote_updated_at": a.get("updated_at"),
+                                 "verdict": "missing_local", "reason": "missing-local"}
+                result["missing_local"].append(path)
+    need_head = []                            # (path, asset) same-size, exact mode
+    for path in sorted(local):
+        full = local[path]
+        asset = remote.get(path)
+        if asset is None:
+            md5 = None; size = None
+            if os.path.isfile(full):
+                try:
+                    size = os.path.getsize(full); md5 = file_md5(full)
+                except OSError:
+                    pass
+            details[path] = {"local_size": size, "remote_size": None,
+                             "local_md5": md5, "remote_etag_md5": None,
+                             "remote_bucket_key": None, "remote_updated_at": None,
+                             "verdict": "missing_remote", "reason": "missing-remote"}
+            result["missing_remote"].append(path)
+            continue
+        if not os.path.isfile(full):
+            details[path] = {"local_size": None, "remote_size": asset.get("size"),
+                             "local_md5": None, "remote_etag_md5": None,
+                             "remote_bucket_key": asset.get("bucket_key"),
+                             "remote_updated_at": asset.get("updated_at"),
+                             "verdict": "missing_local", "reason": "missing-local"}
+            result["missing_local"].append(path)
+            continue
+        size = os.path.getsize(full)
+        rsize = asset.get("size")
+        md5 = None
+        if exact or asset.get("bucket_key"):
+            try:
+                md5 = file_md5(full)
+            except OSError as e:
+                raise SystemExit(f"cannot read {path}: {e}") from None
+        d = {"local_size": size, "remote_size": rsize, "local_md5": md5,
+             "remote_etag_md5": None, "remote_bucket_key": asset.get("bucket_key"),
+             "remote_updated_at": asset.get("updated_at"),
+             "verdict": None, "reason": None}
+        details[path] = d
+        if rsize is not None and size != rsize:
+            d["verdict"] = "differs"; d["reason"] = "size differs"
+            result["differs"].append(path)
+        elif exact:
+            need_head.append((path, asset))   # verdict decided after HEADs
+        else:
+            seen = manifest.get(path)
+            if isinstance(seen, dict) and seen.get("md5"):
+                same_bucket = seen.get("bucket_key") in (None, asset.get("bucket_key"))
+                if same_bucket and md5 == str(seen["md5"]).lower():
+                    d["verdict"] = "same"; d["reason"] = "manifest md5 match"
+                    result["same"].append(path)
+                elif same_bucket:
+                    d["verdict"] = "differs"; d["reason"] = "content differs (manifest md5)"
+                    result["differs"].append(path)
+                else:
+                    d["verdict"] = "unknown"; d["reason"] = "unknown-size-match"
+                    result["unknown"].append(path)
+            else:
+                d["verdict"] = "unknown"; d["reason"] = "unknown-size-match"
+                result["unknown"].append(path)
+    # HEADs for same-size files (exact mode), concurrently like `download`.
+    if need_head:
+        def _head(item):
+            p, a = item
+            return p, bucket_head_md5(a.get("bucket_key"))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            for p, etag_md5 in ex.map(_head, need_head):
+                d = details[p]
+                if etag_md5 is None:
+                    d["verdict"] = "unknown"; d["reason"] = "unknown-size-match (etag unavailable)"
+                    result["unknown"].append(p)
+                elif d["local_md5"] == etag_md5:
+                    d["remote_etag_md5"] = etag_md5
+                    d["verdict"] = "same"; d["reason"] = "etag match"
+                    result["same"].append(p)
+                else:
+                    d["remote_etag_md5"] = etag_md5
+                    d["verdict"] = "differs"; d["reason"] = "content differs (etag)"
+                    result["differs"].append(p)
+    for doc in result["same"], result["unknown"]:
+        doc.sort()
+    result["identical"] = not (result["differs"] or result["missing_local"]
+                               or result["missing_remote"] or result["unknown"])
+    result["checked"] = len(details)
+    result["exact"] = bool(exact)
+    return result
+
+def write_compare_manifest(local_dir, result):
+    """Persist bucket_key/updated_at/size/md5 per remote file into the state
+    file so future `compare --fast` runs need zero extra requests. The md5
+    recorded is the remote content md5 when we have it (exact ETag), else the
+    local md5 for verified-same files; differing files are recorded with the
+    remote identity but md5=None so fast mode never trusts them blindly."""
+    paths = {}
+    for path, d in result["details"].items():
+        if d.get("remote_bucket_key") is None and d.get("remote_size") is None \
+                and path not in result["missing_local"]:
+            continue                      # local-only: nothing remote to record
+        md5 = d.get("remote_etag_md5")
+        if md5 is None and d.get("verdict") == "same":
+            md5 = d.get("local_md5")
+        paths[path] = {"size": d.get("remote_size"),
+                       "bucket_key": d.get("remote_bucket_key"),
+                       "updated_at": d.get("remote_updated_at"), "md5": md5}
+    merge_local_state(os.path.abspath(local_dir), paths)
+
+def cmd_compare(args):
+    pid = args.project_id
+    # A bare project id may carry ":version" (like `download`); a numeric
+    # positional after it is the version (see parsing note in main()).
+    if ":" in pid:
+        head, _, tail = pid.partition(":")
+        if tail.isdigit():
+            if args.version is None:
+                args.version = int(tail)
+            pid = head
+    try:
+        result = compare_project(pid, args.version, args.dir, args.files or None,
+                                 exact=not args.fast, workers=args.workers)
+    except SystemExit as e:
+        print(f"compare: error: {e}", file=sys.stderr)
+        sys.exit(2)
+    if args.write_manifest:
+        write_compare_manifest(args.dir, result)
+    if args.json:
+        print(json.dumps(result, indent=2, sort_keys=True))
+    else:
+        mode = "exact (etag)" if result["exact"] else "fast (size+manifest)"
+        diff = len(result["differs"]); ml = len(result["missing_local"])
+        mr = len(result["missing_remote"]); un = len(result["unknown"])
+        print(f"{pid} @ v{result['version']} vs {args.dir}: {result['checked']} file(s) compared [{mode}]")
+        print(f"  same {len(result['same'])} | differs {diff} | missing_local {ml} | "
+              f"missing_remote {mr} | unknown {un}")
+        reasons = {"size differs": "size differs", "content differs (etag)": "content differs (etag)"}
+        for p in sorted(result["differs"]):
+            d = result["details"][p]
+            print(f"  DIFFERS {p}  [{reasons.get(d['reason'], d['reason'])}] "
+                  f"local {d['local_size']}B vs remote {d['remote_size']}B")
+        for p in sorted(result["missing_local"]):
+            print(f"  MISSING-LOCAL {p}")
+        for p in sorted(result["missing_remote"]):
+            print(f"  MISSING-REMOTE {p}")
+        for p in sorted(result["unknown"]):
+            d = result["details"][p]
+            print(f"  UNKNOWN {p}  [unknown-size-match] size {d['local_size']}B == remote "
+                  f"{d['remote_size']}B (run exact mode or --write-manifest)")
+        print(f"identical: {'yes' if result['identical'] else 'no'}")
+    sys.exit(0 if result["identical"] else 1)
 
 # ---------------------------------------------------------------- download
 
@@ -532,11 +826,44 @@ def load_local_state(d):
     return {}
 
 def save_local_state(d, assets):
+    """Record {path: {size, bucket_key, updated_at, md5}} for downloaded assets.
+
+    md5 is taken from the local copy when it is present and size-matches the
+    listing (download just wrote it); otherwise it is left None. The extra
+    fields let `compare --fast` verify same-size files with zero requests.
+    """
     paths = {}
     for a in assets:
-        paths[a["path"]] = {"size": a.get("size")}
+        entry = {"size": a.get("size"), "bucket_key": a.get("bucket_key"),
+                 "updated_at": a.get("updated_at"), "md5": None}
+        local = os.path.join(d, *a["path"].split("/")) if d else None
+        if local and entry["size"] is not None and os.path.isfile(local) \
+                and os.path.getsize(local) == entry["size"]:
+            try:
+                entry["md5"] = file_md5(local)
+            except OSError:
+                pass
+        paths[a["path"]] = entry
     try:
         json.dump({"paths": paths}, open(os.path.join(d, STATE_FILE), "w"), indent=1)
+    except Exception:
+        pass
+
+def merge_local_state(d, paths):
+    """Merge {path: entry} into the dir's state file, preserving other keys
+    (e.g. a saved binding). Entries merge field-wise; None never clobbers."""
+    st = load_local_state(d) if d else {}
+    cur = st.get("paths") if isinstance(st.get("paths"), dict) else {}
+    for p, entry in (paths or {}).items():
+        merged = dict(cur.get(p) or {})
+        for k, v in entry.items():
+            if v is not None:
+                merged[k] = v
+        cur[p] = merged
+    st["paths"] = cur
+    try:
+        with open(os.path.join(d, STATE_FILE), "w") as f:
+            json.dump(st, f, indent=1)
     except Exception:
         pass
 
@@ -912,12 +1239,89 @@ def main():
     init = sub.add_parser("init", help="scaffold a local project folder")
     init.add_argument("dir"); init.set_defaults(fn=cmd_init)
 
-    args = ap.parse_args()
+    # compare parses its positionals by hand: a plain optional `version`
+    # positional would greedily claim a following file name (or error on it),
+    # so `version` + `files...` arrive as one list and cmd_compare splits a
+    # leading all-digits token off as the version.
+    cp = sub.add_parser("compare", help="read-only: compare local files to a published version (no Relay key, no download)")
+    cp.add_argument("project_id", help="project id (or slug URL / id:version)")
+    cp.add_argument("rest", nargs="*", metavar="[version] [file...]",
+                    help="optional version, then files/dirs to compare (default: whole --dir)")
+    cp.add_argument("--dir", default=".", help="local folder to compare (default .)")
+    grp = cp.add_mutually_exclusive_group()
+    grp.add_argument("--exact", action="store_true",
+                     help="HEAD the CDN per same-size file, compare ETag MD5s (default)")
+    grp.add_argument("--fast", action="store_true",
+                     help="no HEADs: size + recorded manifest; same-size without md5 -> unknown")
+    cp.add_argument("--json", action="store_true", help="print the full result dict as JSON")
+    cp.add_argument("--write-manifest", action="store_true",
+                    help="update .websim-tools-state.json with bucket_key/updated_at/md5")
+    cp.add_argument("--workers", type=int, default=16, help="HEAD concurrency (default 16)")
+    cp.set_defaults(fn=cmd_compare)
+
+    # `compare` needs its free-form [version] [file...] tail to survive options
+    # in ANY position (`compare <id> 70 --dir D a.js`, `compare <id> a.js
+    # --fast`, ...). Argparse cannot resume a `*` positional after an option,
+    # so pull compare's own flags out of argv by hand first, then let
+    # parse_known_args handle the rest of the CLI normally.
+    if len(sys.argv) > 1 and sys.argv[1] == "compare":
+        # --help anywhere before `--`: let argparse print compare help + exit 0
+        _head = sys.argv[2:]
+        if "--" in _head:
+            _head = _head[:_head.index("--")]
+        if "-h" in _head or "--help" in _head:
+            ap.parse_args()          # exits via the help action
+        rest_argv, positionals = [], []
+        it = iter(sys.argv[2:])
+        flags_with_value = {"--dir", "--workers", "--token-file"}
+        flags_bool = {"--exact", "--fast", "--json", "--write-manifest", "-h", "--help"}
+        seen_dd = False
+        for tok in it:
+            if seen_dd:
+                positionals.append(tok)
+            elif tok == "--":
+                seen_dd = True
+            elif tok in flags_bool or (tok.startswith("--") and tok[2:].split("=", 1)[0]
+                                       and "--" + tok[2:].split("=", 1)[0] in flags_bool):
+                rest_argv.append(tok)
+            elif tok in flags_with_value:
+                rest_argv.append(tok)
+                try:
+                    rest_argv.append(next(it))
+                except StopIteration:
+                    ap.error(f"compare: {tok} needs a value")
+            elif tok.startswith("--") and tok[2:].split("=", 1)[0] in flags_with_value:
+                rest_argv.append(tok)
+            elif tok.startswith("-") and tok != "-":
+                ap.error(f"compare: unrecognized option {tok!r} (see `compare --help`)")
+            else:
+                positionals.append(tok)
+        if not positionals:
+            ap.error("compare: project_id is required")
+        sys.argv = [sys.argv[0], "compare"] + rest_argv + [positionals[0], "--"] + positionals[1:]
+        args, _unknown = ap.parse_known_args()
+        if _unknown:
+            ap.error(f"compare: unrecognized arguments: {' '.join(_unknown)}")
+        rest = list(getattr(args, "rest", []) or [])
+        if rest and rest[0].isdigit():
+            args.version = int(rest.pop(0))
+        else:
+            args.version = None
+        args.files = rest
+    else:
+        args = ap.parse_args()
     try:
         sys.stdout.reconfigure(line_buffering=True)   # watch/push logs stream live
     except Exception:
         pass
-    args.fn(args)
+    try:
+        args.fn(args)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        sys.exit(2)
 
 if __name__ == "__main__":
     main()
